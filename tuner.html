@@ -77,6 +77,22 @@
       @media (prefers-reduced-motion: reduce) { .dot.live { animation: none; } }
       .target-label { font-family: "IBM Plex Mono", monospace; font-size: 13px; white-space: nowrap; }
 
+      /* mode switch: six-string vs free (chromatic) */
+      .mode-switch {
+        display: grid; grid-template-columns: 1fr 1fr; gap: 4px;
+        margin-top: 16px; padding: 4px;
+        background: var(--panel-2); border: 1px solid var(--line); border-radius: 14px;
+      }
+      .mode-btn {
+        border: 0; border-radius: 10px; background: transparent;
+        padding: 9px 10px; font-size: 16px; font-weight: 700; color: var(--muted);
+        line-height: 1.25;
+      }
+      .mode-btn .m-sub { display: block; font-size: 11px; font-weight: 500; opacity: 0.8; margin-top: 1px; }
+      .mode-btn.active { background: var(--ink); color: var(--bg); }
+      .btn-auto[hidden] { display: none; }
+      body.free-mode .strings, body.free-mode .chips { opacity: 0.5; }
+
       .note-display {
         display: flex; align-items: center; justify-content: center; gap: 14px;
         margin: 10px 0 2px; min-height: 118px;
@@ -221,6 +237,11 @@
           <div class="target-label" id="targetLabel">自動偵測</div>
         </div>
 
+        <div class="mode-switch" role="group" aria-label="調音模式">
+          <button class="mode-btn active" id="modeStringsBtn" type="button" aria-pressed="true">六弦模式<span class="m-sub">按弦／調弦方式調</span></button>
+          <button class="mode-btn" id="modeFreeBtn" type="button" aria-pressed="false">自由模式<span class="m-sub">任意音，如調到 F</span></button>
+        </div>
+
         <div class="note-display">
           <div class="note-name idle" id="noteName">–</div>
           <div class="note-side">
@@ -247,10 +268,10 @@
         <div class="error" id="errorBox" role="alert"></div>
       </section>
 
-      <div class="section-label">六根弦 — 點一下聽參考音並鎖定該弦</div>
+      <div class="section-label" id="stringsLabel">六根弦 — 點一下聽參考音並鎖定該弦</div>
       <div class="strings" id="strings"></div>
 
-      <div class="section-label">調弦方式</div>
+      <div class="section-label" id="tuningLabel">調弦方式</div>
       <div class="chips" id="tuningChips"></div>
 
       <div class="calib">
@@ -265,7 +286,7 @@
         </div>
       </div>
 
-      <p class="hint">
+      <p class="hint" id="hintText">
         用法：在安靜的地方，把手機靠近音孔，一次撥一根空弦。指針偏左（♭）代表音太低、把弦擰緊一點；偏右（♯）代表太高、放鬆一點；落在中間綠色範圍、顯示「準了」就可以換下一根。沒有麥克風權限也沒關係，點弦的按鈕聽參考音，靠耳朵對音一樣能調。
       </p>
     </main>
@@ -289,6 +310,7 @@
           tuning: TUNINGS[0],
           a4: 440,
           lockedIndex: -1, // -1 = auto
+          freeMode: false, // true = chromatic: nearest semitone, no string/tuning target
           listening: false,
           lastHeardAt: 0,
           smoothLogFreq: null,
@@ -310,7 +332,12 @@
           errorBox: document.getElementById("errorBox"),
           strings: document.getElementById("strings"),
           tuningChips: document.getElementById("tuningChips"),
-          a4Text: document.getElementById("a4Text")
+          a4Text: document.getElementById("a4Text"),
+          modeStringsBtn: document.getElementById("modeStringsBtn"),
+          modeFreeBtn: document.getElementById("modeFreeBtn"),
+          stringsLabel: document.getElementById("stringsLabel"),
+          tuningLabel: document.getElementById("tuningLabel"),
+          hintText: document.getElementById("hintText")
         };
 
         function midiToFreq(midi) {
@@ -372,10 +399,10 @@
           for (var i = 0; i < 6; i++) {
             var btn = stringBtns[i];
             if (!btn) continue;
-            btn.classList.toggle("locked", state.lockedIndex === i);
-            btn.classList.toggle("detected", state.lockedIndex === -1 && state.detectedIndex === i);
-            var isTarget = (state.lockedIndex === i) ||
-              (state.lockedIndex === -1 && state.detectedIndex === i);
+            btn.classList.toggle("locked", !state.freeMode && state.lockedIndex === i);
+            btn.classList.toggle("detected", !state.freeMode && state.lockedIndex === -1 && state.detectedIndex === i);
+            var isTarget = !state.freeMode && ((state.lockedIndex === i) ||
+              (state.lockedIndex === -1 && state.detectedIndex === i));
             btn.classList.toggle("intune", isTarget && cents !== null && Math.abs(cents) <= 5);
           }
         }
@@ -387,35 +414,85 @@
           chip.className = "chip" + (t === state.tuning ? " active" : "");
           chip.textContent = t.name;
           chip.addEventListener("click", function () {
+            var wasFree = state.freeMode;
+            state.freeMode = false;
             state.tuning = t;
             var chips = els.tuningChips.children;
             for (var k = 0; k < chips.length; k++) chips[k].classList.toggle("active", TUNINGS[k] === t);
             buildStrings();
             updateTargetLabel();
+            if (wasFree) showIdle(idleMessage());
           });
           els.tuningChips.appendChild(chip);
         });
 
         /* ---------- mode / target ---------- */
+        var HINT_STRINGS =
+          "用法：在安靜的地方，把手機靠近音孔，一次撥一根空弦。指針偏左（♭）代表音太低、把弦擰緊一點；偏右（♯）代表太高、放鬆一點；落在中間綠色範圍、顯示「準了」就可以換下一根。沒有麥克風權限也沒關係，點弦的按鈕聽參考音，靠耳朵對音一樣能調。";
+        var HINT_FREE =
+          "自由模式不綁任何一根弦、也不看調弦方式：撥弦後會顯示最近的音名和偏差。例如想把六弦從 E 調到 F，就慢慢擰緊，看著音名由 E 變成 F，指針進到中間綠色範圍、顯示「準了 — F2」就是準確的 F。指針偏左代表比顯示的音名低一點、擰緊；偏右代表高一點、放鬆。A4 基準音在自由模式一樣有效。";
+
+        function idleMessage() {
+          if (state.listening) {
+            return state.freeMode ? "自由模式：撥一根弦，我來聽是什麼音" : "撥一根空弦，我來聽";
+          }
+          return state.freeMode
+            ? "自由模式：按「開始聆聽」，然後撥弦"
+            : "按「開始聆聽」，然後撥一根弦";
+        }
+
         function updateTargetLabel() {
-          if (state.lockedIndex >= 0) {
+          if (state.freeMode) {
+            els.targetLabel.textContent = "自由模式 · 任意音";
+          } else if (state.lockedIndex >= 0) {
             var i = state.lockedIndex;
             els.targetLabel.textContent =
               "鎖定 " + (6 - i) + " 弦 " + midiName(stringMidi(i)) + " · " + stringFreq(i).toFixed(1) + " Hz";
           } else {
             els.targetLabel.textContent = "自動偵測";
           }
-          els.autoBtn.classList.toggle("active", state.lockedIndex === -1);
+          els.autoBtn.classList.toggle("active", !state.freeMode && state.lockedIndex === -1);
+          els.autoBtn.hidden = state.freeMode;
+          els.modeStringsBtn.classList.toggle("active", !state.freeMode);
+          els.modeFreeBtn.classList.toggle("active", state.freeMode);
+          els.modeStringsBtn.setAttribute("aria-pressed", String(!state.freeMode));
+          els.modeFreeBtn.setAttribute("aria-pressed", String(state.freeMode));
+          document.body.classList.toggle("free-mode", state.freeMode);
+          els.stringsLabel.textContent = state.freeMode
+            ? "六根弦 — 點一下聽參考音，並切回六弦模式"
+            : "六根弦 — 點一下聽參考音並鎖定該弦";
+          els.tuningLabel.textContent = state.freeMode
+            ? "調弦方式 — 自由模式不使用，點一下切回六弦模式"
+            : "調弦方式";
+          els.hintText.textContent = state.freeMode ? HINT_FREE : HINT_STRINGS;
         }
+
+        function setFreeMode(on) {
+          if (state.freeMode === on) { updateTargetLabel(); return; }
+          state.freeMode = on;
+          state.detectedIndex = -1;
+          updateTargetLabel();
+          refreshStringStates(null);
+          showIdle(idleMessage());
+        }
+        els.modeStringsBtn.addEventListener("click", function () { setFreeMode(false); });
+        els.modeFreeBtn.addEventListener("click", function () { setFreeMode(true); });
+
         function lockString(i) {
+          var wasFree = state.freeMode;
+          state.freeMode = false;
           state.lockedIndex = i;
           updateTargetLabel();
           refreshStringStates(null);
+          if (wasFree) showIdle(idleMessage());
         }
         els.autoBtn.addEventListener("click", function () {
+          var wasFree = state.freeMode;
+          state.freeMode = false;
           state.lockedIndex = -1;
           updateTargetLabel();
           refreshStringStates(null);
+          if (wasFree) showIdle(idleMessage());
         });
 
         /* ---------- A4 calibration ---------- */
@@ -550,19 +627,25 @@
         }
 
         function showPitch(freq) {
-          var targetIndex, cents;
-          if (state.lockedIndex >= 0) {
+          var midiFloat = 69 + 12 * Math.log2(freq / state.a4);
+          var nearestMidi = Math.round(midiFloat);
+          var targetIndex = -1, cents, freeName = null;
+          if (state.freeMode) {
+            // Chromatic: deviation from the nearest semitone, whatever it is.
+            cents = (midiFloat - nearestMidi) * 100;
+            freeName = midiName(nearestMidi);
+            state.detectedIndex = -1;
+          } else if (state.lockedIndex >= 0) {
             targetIndex = state.lockedIndex;
             cents = 1200 * Math.log2(freq / stringFreq(targetIndex));
+            state.detectedIndex = targetIndex;
           } else {
             var near = nearestString(freq);
             targetIndex = near.index;
             cents = near.cents;
+            state.detectedIndex = targetIndex;
           }
-          state.detectedIndex = targetIndex;
 
-          var midiFloat = 69 + 12 * Math.log2(freq / state.a4);
-          var nearestMidi = Math.round(midiFloat);
           els.noteName.textContent = midiName(nearestMidi);
           els.noteName.classList.remove("idle");
           els.freqText.textContent = freq.toFixed(1) + " Hz";
@@ -577,16 +660,22 @@
           els.noteName.classList.toggle("intune", abs <= 5);
 
           if (abs <= 5) {
-            els.verdict.textContent = "✓ 準了 — " + (6 - targetIndex) + " 弦 " + midiName(stringMidi(targetIndex));
+            els.verdict.textContent = state.freeMode
+              ? "✓ 準了 — " + freeName
+              : "✓ 準了 — " + (6 - targetIndex) + " 弦 " + midiName(stringMidi(targetIndex));
             els.verdict.className = "verdict good";
           } else if (cents < 0) {
-            els.verdict.textContent = "偏低，把 " + (6 - targetIndex) + " 弦擰緊一點";
+            els.verdict.textContent = state.freeMode
+              ? freeName + " 偏低，擰緊一點"
+              : "偏低，把 " + (6 - targetIndex) + " 弦擰緊一點";
             els.verdict.className = "verdict off";
           } else {
-            els.verdict.textContent = "偏高，把 " + (6 - targetIndex) + " 弦放鬆一點";
+            els.verdict.textContent = state.freeMode
+              ? freeName + " 偏高，放鬆一點"
+              : "偏高，把 " + (6 - targetIndex) + " 弦放鬆一點";
             els.verdict.className = "verdict off";
           }
-          refreshStringStates(cents);
+          refreshStringStates(state.freeMode ? null : cents);
         }
 
         function showIdle(message) {
@@ -620,7 +709,7 @@
             }
             showPitch(Math.pow(2, state.smoothLogFreq));
           } else if (now - state.lastHeardAt > 1400 && state.smoothLogFreq !== null) {
-            showIdle("撥一根空弦，我來聽");
+            showIdle(idleMessage());
           }
         }
 
@@ -675,7 +764,7 @@
           if (stream) { stream.getTracks().forEach(function (t) { t.stop(); }); stream = null; }
           analyser = null;
           setListeningUI(false);
-          showIdle("按「開始聆聽」，然後撥一根弦");
+          showIdle(idleMessage());
         }
 
         els.micBtn.addEventListener("click", function () {
@@ -710,7 +799,7 @@
             source.connect(analyser);
             state.lastHeardAt = performance.now();
             setListeningUI(true);
-            showIdle("撥一根空弦，我來聽");
+            showIdle(idleMessage());
             rafId = requestAnimationFrame(analyseLoop);
           }).catch(function (err) {
             setListeningUI(false);
